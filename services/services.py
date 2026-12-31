@@ -252,3 +252,15 @@ async def connection_monitor(client, db, workspace_dir, processed_msg_ids, entit
             was_connected = is_connected
         except Exception as e:
             logger.error(f"Error in network monitor: {str(e)}")
+
+
+async def media_cleanup_loop(db):
+    """Runs media cache disk cleanup on startup and periodically based on MEDIA_CLEANUP_INTERVAL."""
+    from downloader import cleanup_media_storage
+    while True:
+        try:
+            await cleanup_media_storage(db=db, dry_run=False, force=False)
+        except Exception as e:
+            logger.error(f"Error in media_cleanup_loop: {str(e)}")
+        interval = max(60, int(getattr(config, "MEDIA_CLEANUP_INTERVAL", 3600) or 3600))
+        await asyncio.sleep(interval)

@@ -130,6 +130,13 @@ _gemini_models_raw = os.getenv("GEMINI_MODELS", "") or os.getenv("GEMINI_MODEL",
 GEMINI_MODELS = [m.strip() for m in _gemini_models_raw.split(",") if m.strip()]
 
 THINKING_LEVEL = os.getenv("THINKING_LEVEL", "high").lower()
+# Multi-mode thinking profiles & flexible switching rules
+THINKING_ENABLED = _get_bool("THINKING_ENABLED", True)
+THINKING_MODE = os.getenv("THINKING_MODE", "").strip().lower()
+THINKING_MODES_CONFIG = os.getenv("THINKING_MODES_CONFIG", "").strip()
+THINKING_RULES = os.getenv("THINKING_RULES", "").strip()
+THINKING_FALLBACK_MODE = os.getenv("THINKING_FALLBACK_MODE", "").strip().lower()
+THINKING_INCLUDE_THOUGHTS = _get_bool("THINKING_INCLUDE_THOUGHTS", False)
 TEMPERATURE = _get_float("TEMPERATURE", 0.7)
 TOP_P = _get_float("TOP_P", 0.95)
 STOP_SEQUENCES = _parse_list("STOP_SEQUENCES", [])
@@ -201,6 +208,8 @@ AUTO_ATTACH_FILES_TO_CONTEXT = _get_bool("AUTO_ATTACH_FILES_TO_CONTEXT", False)
 
 AUTO_SAVE_TEXT_RULE = os.getenv("AUTO_SAVE_TEXT_RULE", "all")
 AUTO_SAVE_FILE_RULE = os.getenv("AUTO_SAVE_FILE_RULE", "all")
+AUTO_SAVE_FILE_WHITELIST = _parse_list("AUTO_SAVE_FILE_WHITELIST", [])
+AUTO_SAVE_FILE_BLACKLIST = _parse_list("AUTO_SAVE_FILE_BLACKLIST", [])
 
 
 # =====================================================================
@@ -365,6 +374,31 @@ MAX_FILE_SIZE = _get_int("MAX_FILE_SIZE", 500 * 1024 * 1024)
 DUPLICATE_CACHE_SIZE = _get_int("DUPLICATE_CACHE_SIZE", 1000)
 AVATAR_CACHE_TIME = _get_int("AVATAR_CACHE_TIME", 86400)
 DEFAULT_RESULT_INDEX = _get_int("DEFAULT_RESULT_INDEX", 0)
+
+# Disk media & cache retention limits (0 disables a specific limit)
+MEDIA_CLEANUP_ENABLED = _get_bool("MEDIA_CLEANUP_ENABLED", True)
+MEDIA_CLEANUP_INTERVAL = _get_int("MEDIA_CLEANUP_INTERVAL", 3600)
+TEMP_MEDIA_MAX_MB = _get_int("TEMP_MEDIA_MAX_MB", 2048)
+TEMP_MEDIA_MAX_FILES = _get_int("TEMP_MEDIA_MAX_FILES", 2000)
+TEMP_MEDIA_MAX_AGE_SECONDS = _get_int("TEMP_MEDIA_MAX_AGE_SECONDS", 7 * 86400)
+TEMP_MEDIA_ORPHAN_GRACE_SECONDS = _get_int("TEMP_MEDIA_ORPHAN_GRACE_SECONDS", 3600)
+EMOJI_CACHE_MAX_MB = _get_int("EMOJI_CACHE_MAX_MB", 100)
+EMOJI_CACHE_MAX_AGE_SECONDS = _get_int("EMOJI_CACHE_MAX_AGE_SECONDS", 30 * 86400)
+AVATAR_CACHE_MAX_MB = _get_int("AVATAR_CACHE_MAX_MB", 100)
+GIFT_CACHE_MAX_MB = _get_int("GIFT_CACHE_MAX_MB", 50)
+GIFT_CACHE_MAX_AGE_SECONDS = _get_int("GIFT_CACHE_MAX_AGE_SECONDS", 30 * 86400)
+MEDIA_DB_CLEANUP_ON_EVICT = _get_bool("MEDIA_DB_CLEANUP_ON_EVICT", True)
+SHARED_MEMORY_MEDIA_CACHE_MAX = _get_int("SHARED_MEMORY_MEDIA_CACHE_MAX", 500)
+
+# Root bot_workspace/ file cleanup rules (disabled by default; protects scripts/configs/bot_avatar)
+WORKSPACE_CLEANUP_ENABLED = _get_bool("WORKSPACE_CLEANUP_ENABLED", False)
+WORKSPACE_CLEANUP_RULE = os.getenv("WORKSPACE_CLEANUP_RULE", "ext:jpg,jpeg,png,webp,gif,mp4,mov,avi,mkv,webm,mp3,wav,ogg,m4a,flac,pdf,zip,rar,7z,tar,gz,apk,bin")
+WORKSPACE_CLEANUP_WHITELIST = _parse_list("WORKSPACE_CLEANUP_WHITELIST", [])
+WORKSPACE_CLEANUP_BLACKLIST = _parse_list("WORKSPACE_CLEANUP_BLACKLIST", ["*.py", "*.sh", "*.js", "*.ts", "*.json", "*.yaml", "*.yml", "*.toml", "*.txt", "*.md", "*.csv", "*.db", "*.db-wal", "*.db-shm", "*.sqlite", "*.session", "*.env", "bot_avatar.*"])
+WORKSPACE_CLEANUP_MAX_MB = _get_int("WORKSPACE_CLEANUP_MAX_MB", 512)
+WORKSPACE_CLEANUP_MAX_FILES = _get_int("WORKSPACE_CLEANUP_MAX_FILES", 200)
+WORKSPACE_CLEANUP_MAX_AGE_SECONDS = _get_int("WORKSPACE_CLEANUP_MAX_AGE_SECONDS", 14 * 86400)
+WORKSPACE_CLEANUP_GRACE_SECONDS = _get_int("WORKSPACE_CLEANUP_GRACE_SECONDS", 3600)
 
 DIALOGS_LIMIT = _get_int("DIALOGS_LIMIT", 50)
 BOOTSTRAP_MESSAGES_LIMIT = _get_int("BOOTSTRAP_MESSAGES_LIMIT", 20)

@@ -21,6 +21,13 @@ from context_manager import AIContextManager
 from response_executor import AIResponseExecutor
 from permission_manager import permission_manager
 from command_manager import command_manager
+from thinking_manager import (
+    build_thinking_config,
+    build_thinking_context,
+    get_thinking_fallback_mode,
+    is_thinking_unsupported_error,
+    resolve_thinking_mode,
+)
 import tools
 
 logger = logging.getLogger("GeminiManager")
@@ -88,6 +95,7 @@ class GeminiManager:
         self.context_mgr = AIContextManager(db_manager, self.key_manager)
         self.executor = AIResponseExecutor(telegram_client, db_manager)
         self._last_system_prompt_hash = None
+        self._chat_thinking_overrides: Dict[str, str] = {}
 
     def _is_503_error(self, err: Any) -> bool:
         if hasattr(self.key_manager, "is_503_error"):
@@ -352,6 +360,27 @@ class GeminiManager:
 
         typing_task = asyncio.create_task(send_typing_loop())
 
+        # Pre-load last user message metadata for dynamic thinking-mode rule evaluation
+        last_user_text = ""
+        last_user_has_media = False
+        try:
+            async with self.db.db.execute(
+                "SELECT text, media_info FROM messages WHERE chat_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+                (str(chat_id),),
+            ) as cursor:
+                u_row = await cursor.fetchone()
+                if u_row:
+                    last_user_text = str(u_row[0] or "")
+                    last_user_has_media = bool(u_row[1])
+        except Exception as e_u:
+            logger.debug(f"Failed to fetch last user text for thinking rules: {e_u}")
+
+        chat_thinking_override = self._chat_thinking_overrides.get(str(chat_id))
+        thinking_disabled_for_turn = False
+        thinking_fallback_override: Optional[str] = None
+        applied_thinking_mode = None
+        applied_thinking_reason = None
+
         max_turns = config.MAX_TURNS
         should_ignore = False
         context_repair_attempts = 0
@@ -489,6 +518,31 @@ class GeminiManager:
                 gen_503_attempt = 0
                 active_model = self.key_manager.get_model()
 
+                if thinking_disabled_for_turn:
+                    config_obj.thinking_config = None
+                    applied_thinking_mode = "omitted"
+                    applied_thinking_reason = "api_unsupported"
+                else:
+                    t_ctx = build_thinking_context(
+                        chat_id=str(chat_id),
+                        chat_entity=chat_entity,
+                        user_text=last_user_text,
+                        has_media=last_user_has_media,
+                        has_tools=bool(allowed_callables),
+                        tokens=total_tokens,
+                        turn=turn + 1,
+                        model_name=active_model,
+                        is_triggered=True,
+                        media_type="media" if last_user_has_media else "text",
+                    )
+                    ov_mode = thinking_fallback_override or chat_thinking_override
+                    t_mode, t_reason = resolve_thinking_mode(t_ctx, override_mode=ov_mode)
+                    t_cfg = build_thinking_config(t_mode, model_name=active_model)
+                    config_obj.thinking_config = t_cfg
+                    applied_thinking_mode = t_mode
+                    applied_thinking_reason = t_reason
+                    logger.info(f"Thinking mode resolved for chat {chat_id} (model '{active_model}'): {t_mode} ({t_reason}) -> {t_cfg}")
+
                 while True:
                     logger.info(f"Requesting generation from Gemini API (Turn {turn + 1}/{max_turns})...")
                     try:
@@ -588,6 +642,22 @@ class GeminiManager:
                                                 new_c_parts.append(p)
                                         c.parts = new_c_parts or [types.Part.from_text(text="[System: Context restored]")]
                                     await asyncio.sleep(config.TIMEOUT_SLEEP)
+                                    outer_action = "continue"
+                                    break
+                                elif is_thinking_unsupported_error(e) and config_obj.thinking_config is not None:
+                                    fb_mode = get_thinking_fallback_mode(applied_thinking_mode or "")
+                                    if fb_mode and not thinking_fallback_override:
+                                        logger.warning(
+                                            f"Model '{active_model}' rejected thinking mode '{applied_thinking_mode}' ({e}). "
+                                            f"Retrying with THINKING_FALLBACK_MODE='{fb_mode}'..."
+                                        )
+                                        thinking_fallback_override = fb_mode
+                                    else:
+                                        logger.warning(
+                                            f"Model '{active_model}' rejected thinking_config ({e}). "
+                                            f"Retrying without thinking_config..."
+                                        )
+                                        thinking_disabled_for_turn = True
                                     outer_action = "continue"
                                     break
                                 else:

@@ -521,6 +521,159 @@ class DBManager:
 
         return history
 
+    @staticmethod
+    def _extract_media_paths(media_info_str: Optional[str]) -> List[str]:
+        if not media_info_str:
+            return []
+        try:
+            data = json.loads(media_info_str)
+            items = data.get("items") if isinstance(data, dict) and isinstance(data.get("items"), list) else [data]
+            paths = []
+            for item in items:
+                if isinstance(item, dict) and item.get("path"):
+                    paths.append(str(item["path"]))
+            return paths
+        except Exception:
+            return []
+
+    async def get_all_referenced_media_paths(self) -> set:
+        """Returns normalized absolute paths and basenames of all media currently referenced in messages.media_info."""
+        import os
+        refs = set()
+        async with self.db.execute("SELECT media_info FROM messages WHERE media_info IS NOT NULL") as cursor:
+            rows = await cursor.fetchall()
+        for (media_info_str,) in rows:
+            for p in self._extract_media_paths(media_info_str):
+                refs.add(os.path.normpath(p))
+        return refs
+
+    async def _delete_unreferenced_media_files(self, candidate_paths: List[str]) -> int:
+        """Deletes candidate media files from the configured temp_media dir if no DB row still references them."""
+        if not candidate_paths:
+            return 0
+        import os
+        from pathlib import Path
+        temp_dir = (config.WORKSPACE_DIR / config.TEMP_MEDIA_DIR_NAME).resolve()
+        still_referenced = await self.get_all_referenced_media_paths()
+        still_ref_basenames = {os.path.basename(p) for p in still_referenced}
+        deleted = 0
+        seen = set()
+        for raw_p in candidate_paths:
+            norm_p = os.path.normpath(str(raw_p))
+            if norm_p in seen:
+                continue
+            seen.add(norm_p)
+            if norm_p in still_referenced or os.path.basename(norm_p) in still_ref_basenames:
+                continue
+            try:
+                p_obj = Path(raw_p)
+                if not p_obj.exists() or not p_obj.is_file():
+                    continue
+                resolved = p_obj.resolve()
+                if resolved.parent != temp_dir and temp_dir not in resolved.parents:
+                    continue
+                resolved.unlink()
+                deleted += 1
+            except Exception as e:
+                logger.debug(f"Failed to delete unreferenced media file {raw_p}: {e}")
+        return deleted
+
+    async def prune_media_info_paths(self, removed_paths: set) -> int:
+        """Removes evicted/missing file paths from messages.media_info so DB stays consistent with disk."""
+        if not removed_paths:
+            return 0
+        import os
+        removed_norm = {os.path.normpath(str(p)) for p in removed_paths}
+        removed_names = {os.path.basename(p) for p in removed_norm}
+        updated = 0
+        async with self.db.execute("SELECT id, media_info FROM messages WHERE media_info IS NOT NULL") as cursor:
+            rows = await cursor.fetchall()
+        for row_id, media_info_str in rows:
+            try:
+                data = json.loads(media_info_str)
+            except Exception:
+                continue
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                orig_items = data["items"]
+                kept_items = [
+                    it for it in orig_items
+                    if not (
+                        isinstance(it, dict)
+                        and it.get("path")
+                        and (
+                            os.path.normpath(str(it["path"])) in removed_norm
+                            or os.path.basename(str(it["path"])) in removed_names
+                        )
+                    )
+                ]
+                if len(kept_items) != len(orig_items):
+                    new_val = json.dumps({**data, "items": kept_items}, ensure_ascii=False) if kept_items else None
+                    await self.db.execute("UPDATE messages SET media_info = ? WHERE id = ?", (new_val, row_id))
+                    updated += 1
+            elif isinstance(data, dict) and data.get("path"):
+                p_str = str(data["path"])
+                if os.path.normpath(p_str) in removed_norm or os.path.basename(p_str) in removed_names:
+                    await self.db.execute("UPDATE messages SET media_info = NULL WHERE id = ?", (row_id,))
+                    updated += 1
+        if updated:
+            await self.db.commit()
+        return updated
+
+    async def prune_stale_media_shared_memory(self, max_entries: int = None) -> int:
+        """Prunes stale/excess Google File URI & media summary cache entries from shared_memory."""
+        if max_entries is None:
+            max_entries = int(getattr(config, "SHARED_MEMORY_MEDIA_CACHE_MAX", 500) or 0)
+        deleted = 0
+        # 1. Remove orphaned Google File URI reverse mappings (https://generativelanguage... -> mime)
+        async with self.db.execute(
+            "SELECT key, value FROM shared_memory WHERE key LIKE ? OR key LIKE ?",
+            ("google_file_uri_%", "https://generativelanguage.googleapis.com/%")
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        uri_mappings = []
+        reverse_keys = set()
+        for k, v in rows:
+            if k.startswith("google_file_uri_"):
+                uri_mappings.append((k, v))
+            elif k.startswith("https://generativelanguage.googleapis.com/"):
+                reverse_keys.add(k)
+
+        referenced_uris = {v for _, v in uri_mappings if v}
+        orphan_uris = [k for k in reverse_keys if k not in referenced_uris]
+        for ok in orphan_uris:
+            await self.db.execute("DELETE FROM shared_memory WHERE key = ?", (ok,))
+            deleted += 1
+
+        # 2. Enforce cap on google_file_uri_* entries (rowid oldest first)
+        if max_entries > 0:
+            async with self.db.execute(
+                "SELECT rowid, key, value FROM shared_memory WHERE key LIKE ? ORDER BY rowid DESC",
+                ("google_file_uri_%",)
+            ) as cursor:
+                g_rows = await cursor.fetchall()
+            if len(g_rows) > max_entries:
+                for _, k, v in g_rows[max_entries:]:
+                    await self.db.execute("DELETE FROM shared_memory WHERE key = ?", (k,))
+                    deleted += 1
+                    if v and str(v).startswith("https://generativelanguage.googleapis.com/"):
+                        await self.db.execute("DELETE FROM shared_memory WHERE key = ?", (v,))
+                        deleted += 1
+
+            async with self.db.execute(
+                "SELECT rowid, key FROM shared_memory WHERE key LIKE ? ORDER BY rowid DESC",
+                ("media_summary_%",)
+            ) as cursor:
+                s_rows = await cursor.fetchall()
+            if len(s_rows) > max_entries:
+                for _, k in s_rows[max_entries:]:
+                    await self.db.execute("DELETE FROM shared_memory WHERE key = ?", (k,))
+                    deleted += 1
+
+        if deleted:
+            await self.db.commit()
+        return deleted
+
     async def clear_history_for_summarization(self, chat_id: str, keep_last_n: int = None):
         if keep_last_n is None: keep_last_n = config.SUMMARIZATION_KEEP_LIMIT
         async with self.db.execute("""
@@ -533,25 +686,50 @@ class DBManager:
             return
         
         min_id_to_keep = rows[-1][0]
+        candidate_paths = []
+        async with self.db.execute(
+            "SELECT media_info FROM messages WHERE id < ? AND media_info IS NOT NULL",
+            (min_id_to_keep,)
+        ) as cursor:
+            for (mi,) in await cursor.fetchall():
+                candidate_paths.extend(self._extract_media_paths(mi))
+
         await self.db.execute("DELETE FROM messages WHERE id < ?", (min_id_to_keep,))
         await self.db.commit()
+        if candidate_paths:
+            await self._delete_unreferenced_media_files(candidate_paths)
 
     async def clear_chat_history(self, chat_id: str):
         chat_id = normalize_chat_id(chat_id)
+        candidate_paths = []
+        async with self.db.execute(
+            "SELECT media_info FROM messages WHERE chat_id = ? AND media_info IS NOT NULL",
+            (str(chat_id),)
+        ) as cursor:
+            for (mi,) in await cursor.fetchall():
+                candidate_paths.extend(self._extract_media_paths(mi))
+
         await self.db.execute("DELETE FROM messages WHERE chat_id = ?", (str(chat_id),))
         await self.db.execute("DELETE FROM msgs_meta WHERE chat_id = ?", (str(chat_id),))
         await self.db.execute("DELETE FROM summaries WHERE chat_id = ?", (str(chat_id),))
         await self.db.commit()
+        if candidate_paths:
+            await self._delete_unreferenced_media_files(candidate_paths)
 
     async def delete_single_message(self, chat_id: str, msg_id: int) -> bool:
         chat_id = normalize_chat_id(chat_id)
-        async with self.db.execute("SELECT 1 FROM messages WHERE chat_id = ? AND msg_id = ?", (str(chat_id), int(msg_id))) as cursor:
-            exists = await cursor.fetchone()
-        if not exists:
+        async with self.db.execute("SELECT media_info FROM messages WHERE chat_id = ? AND msg_id = ?", (str(chat_id), int(msg_id))) as cursor:
+            rows = await cursor.fetchall()
+        if not rows:
             return False
+        candidate_paths = []
+        for (mi,) in rows:
+            candidate_paths.extend(self._extract_media_paths(mi))
         await self.db.execute("DELETE FROM messages WHERE chat_id = ? AND msg_id = ?", (str(chat_id), int(msg_id)))
         await self.db.execute("DELETE FROM msgs_meta WHERE chat_id = ? AND msg_id = ?", (str(chat_id), int(msg_id)))
         await self.db.commit()
+        if candidate_paths:
+            await self._delete_unreferenced_media_files(candidate_paths)
         return True
 
     async def update_summary(self, chat_id: str, summary_text: str):

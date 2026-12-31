@@ -849,3 +849,489 @@ def get_all_project_modules() -> dict:
 async def should_send_read_acknowledge(message_or_event, me, db=None, is_trigger_fired: bool = False) -> bool:
     import config
     return matches_advanced_filter(message_or_event, me, config.READ_ACK_WHITELIST, config.READ_ACK_BLACKLIST, is_trigger_fired=is_trigger_fired, default_allow=True)
+
+
+def _split_rule_clauses(raw_rule: str) -> list:
+    """Splits a rule string into OR clauses separated by ; (or newlines), ignoring escaped semicolons."""
+    if not raw_rule:
+        return []
+    parts = []
+    buf = []
+    escaped = False
+    for ch in str(raw_rule):
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            buf.append(ch)
+            continue
+        if ch in (";", "\n"):
+            clause = "".join(buf).strip()
+            if clause:
+                parts.append(clause)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_rule_atoms(clause: str) -> list:
+    """Splits an AND clause into atoms separated by , or +, while keeping commas inside ext:a,b or {n,m} regex."""
+    atoms = []
+    buf = []
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    escaped = False
+    i = 0
+    s = str(clause)
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+
+        if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+            if ch == "+":
+                atom = "".join(buf).strip()
+                if atom:
+                    atoms.append(atom)
+                buf = []
+                i += 1
+                continue
+            if ch == ",":
+                current = "".join(buf).strip().lower()
+                # If inside a multi-value prefix like ext:jpg,png or type:photo,sticker without a following key:, keep together
+                rest = s[i + 1:].strip()
+                rest_head = rest.split(":", 1)[0].lstrip("!").strip().lower() if ":" in rest else ""
+                known_keys = {
+                    "peer", "chat", "user", "sender", "trigger", "type", "mime", "ext",
+                    "max_mb", "min_mb", "max_size", "min_size", "name", "regex", "text",
+                    "caption", "outgoing", "has_text", "has_media", "has_tools", "min_len",
+                    "max_len", "min_tokens", "max_tokens", "min_turn", "max_turn", "model",
+                    "min_age", "max_age", "path",
+                }
+                is_list_val = current.lstrip("!").startswith(("ext:", "type:", "mime:", "peer:", "chat:", "user:", "sender:", "trigger:"))
+                if is_list_val and rest_head not in known_keys and rest.lstrip("!").lower() not in ("all", "any", "*", "none", "default"):
+                    buf.append(ch)
+                    i += 1
+                    continue
+                atom = "".join(buf).strip()
+                if atom:
+                    atoms.append(atom)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        atoms.append(tail)
+    return atoms
+
+
+def _eval_rule_atom(atom: str, ctx: dict) -> bool:
+    """Evaluates a single DSL atom (with optional leading ! negation) against a context dict."""
+    import fnmatch
+    raw = str(atom).strip()
+    if not raw:
+        return True
+    negated = False
+    while raw.startswith("!"):
+        negated = not negated
+        raw = raw[1:].strip()
+    if not raw:
+        return False
+
+    low = raw.lower()
+    if low in ("all", "any", "*", "default"):
+        res = True
+    elif low in ("none", "nothing", "false", "0", "never"):
+        res = False
+    elif ":" not in raw:
+        text_val = str(ctx.get("text") or "")
+        name_val = str(ctx.get("name") or "")
+        is_simple_glob = (
+            any(ch in raw for ch in ("*", "?"))
+            and not any(ch in raw for ch in ("\\", "(", ")", "^", "$", "+", "|", "{", "}"))
+        )
+        if is_simple_glob and name_val:
+            res = fnmatch.fnmatch(name_val.lower(), low)
+        else:
+            hay = f"{text_val}\n{name_val}".strip()
+            try:
+                res = bool(re.search(raw, hay, re.IGNORECASE))
+            except Exception:
+                res = (fnmatch.fnmatch(name_val.lower(), low) if name_val else False) or (low in hay.lower())
+    else:
+        key, val = raw.split(":", 1)
+        key = key.strip().lower()
+        val_raw = val.strip()
+        val_low = val_raw.lower()
+        val_items = [v.strip().lower() for v in val_low.split(",") if v.strip()]
+
+        if key == "peer":
+            peer = str(ctx.get("peer_type") or "").lower()
+            res = peer in val_items
+        elif key == "chat":
+            c_id = str(ctx.get("chat_id") or "").lower()
+            c_user = str(ctx.get("chat_username") or "").lower()
+            c_user_at = c_user if not c_user or c_user.startswith("@") else f"@{c_user}"
+            res = any(v in (c_id, c_user, c_user_at, c_user.lstrip("@")) for v in val_items if v)
+        elif key in ("user", "sender"):
+            u_id = str(ctx.get("sender_id") or "").lower()
+            u_user = str(ctx.get("sender_username") or "").lower()
+            u_user_at = u_user if not u_user or u_user.startswith("@") else f"@{u_user}"
+            res = any(v in (u_id, u_user, u_user_at, u_user.lstrip("@")) for v in val_items if v)
+        elif key == "trigger":
+            is_trig = bool(ctx.get("is_triggered", False))
+            t_states = {str(s).lower() for s in (ctx.get("trigger_states") or [])}
+            res = False
+            for v in val_items:
+                if v in ("all", "any", "*", "true"):
+                    res = res or is_trig
+                elif v in ("none", "false"):
+                    res = res or (not is_trig)
+                elif v in ("name", "first_name"):
+                    res = res or ("name" in t_states or "first_name" in t_states)
+                else:
+                    res = res or (v in t_states)
+        elif key == "type":
+            m_type = str(ctx.get("media_type") or "").lower()
+            res = m_type in val_items
+        elif key == "mime":
+            mime = str(ctx.get("mime_type") or "").lower()
+            res = any(
+                (v.endswith("/") and mime.startswith(v))
+                or (v.endswith("/*") and mime.startswith(v[:-1]))
+                or fnmatch.fnmatch(mime, v)
+                or mime == v
+                or (v in mime if "/" not in v else False)
+                for v in val_items
+            )
+        elif key == "ext":
+            ext = str(ctx.get("ext") or "").lower().lstrip(".")
+            norm_exts = [v.lstrip(".") for v in val_items]
+            res = bool(ext) and ext in norm_exts
+        elif key == "name":
+            name = str(ctx.get("name") or "")
+            name_low = name.lower()
+            res = False
+            for item in [x.strip() for x in val_raw.split(",") if x.strip()]:
+                if any(ch in item for ch in ("*", "?", "[")):
+                    if fnmatch.fnmatch(name_low, item.lower()):
+                        res = True
+                        break
+                else:
+                    try:
+                        if re.search(item, name, re.IGNORECASE):
+                            res = True
+                            break
+                    except Exception:
+                        if item.lower() in name_low:
+                            res = True
+                            break
+        elif key in ("regex", "text"):
+            text_val = str(ctx.get("text") or "")
+            try:
+                res = bool(re.search(val_raw, text_val, re.IGNORECASE))
+            except Exception:
+                res = val_low in text_val.lower()
+        elif key == "caption":
+            is_cap = bool(ctx.get("is_caption", False))
+            text_val = str(ctx.get("text") or "")
+            if not is_cap:
+                res = False
+            else:
+                try:
+                    res = bool(re.search(val_raw, text_val, re.IGNORECASE))
+                except Exception:
+                    res = val_low in text_val.lower()
+        elif key == "model":
+            model = str(ctx.get("model") or "").lower()
+            res = any(
+                (v in model) or (fnmatch.fnmatch(model, v))
+                for v in val_items
+            )
+            if not res:
+                try:
+                    res = bool(re.search(val_raw, model, re.IGNORECASE))
+                except Exception:
+                    pass
+        elif key in ("max_mb", "min_mb"):
+            sz_mb = float(ctx.get("size_bytes") or 0) / (1024 * 1024)
+            try:
+                bound = float(val_low)
+                res = sz_mb <= bound if key == "max_mb" else sz_mb >= bound
+            except ValueError:
+                res = False
+        elif key in ("max_size", "min_size"):
+            sz = float(ctx.get("size_bytes") or 0)
+            try:
+                bound = float(val_low)
+                res = sz <= bound if key == "max_size" else sz >= bound
+            except ValueError:
+                res = False
+        elif key in ("min_age", "max_age"):
+            age = float(ctx.get("age_seconds") or 0)
+            try:
+                bound = float(val_low)
+                res = age >= bound if key == "min_age" else age <= bound
+            except ValueError:
+                res = False
+        elif key in ("min_len", "max_len"):
+            length = len(str(ctx.get("text") or ""))
+            try:
+                bound = int(val_low)
+                res = length >= bound if key == "min_len" else length <= bound
+            except ValueError:
+                res = False
+        elif key in ("min_tokens", "max_tokens"):
+            tok = int(ctx.get("tokens") or 0)
+            try:
+                bound = int(val_low)
+                res = tok >= bound if key == "min_tokens" else tok <= bound
+            except ValueError:
+                res = False
+        elif key in ("min_turn", "max_turn"):
+            turn = int(ctx.get("turn") or 0)
+            try:
+                bound = int(val_low)
+                res = turn >= bound if key == "min_turn" else turn <= bound
+            except ValueError:
+                res = False
+        elif key in ("outgoing", "has_text", "has_media", "has_tools"):
+            want = val_low in ("true", "1", "yes", "on")
+            res = bool(ctx.get(key, False)) == want
+        elif key == "path":
+            p_val = str(ctx.get("path") or "").lower()
+            res = any(fnmatch.fnmatch(p_val, v) or v in p_val for v in val_items)
+        else:
+            res = False
+
+    return (not res) if negated else res
+
+
+def evaluate_rule_expression(rule_expr, ctx: dict, default_result: bool = True) -> bool:
+    """
+    Evaluates a flexible DSL rule expression against ctx.
+    Clauses separated by ; or newline are OR-ed; atoms inside a clause separated by + or , are AND-ed.
+    Supports ! negation on any atom.
+    """
+    if rule_expr is None:
+        return default_result
+    if isinstance(rule_expr, bool):
+        return rule_expr
+    if isinstance(rule_expr, (list, tuple)):
+        rule_str = ";".join(str(x) for x in rule_expr if str(x).strip())
+    else:
+        rule_str = str(rule_expr).strip()
+
+    if not rule_str:
+        return default_result
+    low = rule_str.lower()
+    if low in ("all", "any", "*"):
+        return True
+    if low in ("none", "nothing", "false", "0", "never"):
+        return False
+
+    clauses = _split_rule_clauses(rule_str)
+    if not clauses:
+        return default_result
+    for clause in clauses:
+        atoms = _split_rule_atoms(clause)
+        if not atoms:
+            continue
+        if all(_eval_rule_atom(a, ctx) for a in atoms):
+            return True
+    return False
+
+
+def matches_file_patterns(filename: str, patterns) -> bool:
+    """Matches filename against glob/substring/regex patterns list (comma-separated string or list)."""
+    import fnmatch
+    if not patterns:
+        return False
+    if isinstance(patterns, str):
+        p_list = [x.strip() for x in patterns.split(",") if x.strip()]
+    else:
+        p_list = [str(x).strip() for x in patterns if str(x).strip()]
+    if not p_list:
+        return False
+    name = str(filename or "")
+    name_low = name.lower()
+    for pat in p_list:
+        pat_low = pat.lower()
+        if pat_low in ("all", "any", "*"):
+            return True
+        if pat_low in ("none", "nothing", "empty", "null"):
+            continue
+        if pat_low.startswith("ext:"):
+            ext_val = Path(name).suffix.lower().lstrip(".")
+            if ext_val and ext_val in [e.strip().lstrip(".") for e in pat_low[4:].split(",") if e.strip()]:
+                return True
+        elif any(ch in pat for ch in ("*", "?", "[")):
+            if fnmatch.fnmatch(name_low, pat_low):
+                return True
+        else:
+            if name_low == pat_low or pat_low in name_low:
+                return True
+    return False
+
+
+def should_auto_save_file(
+    message,
+    is_private: bool = False,
+    mentioned: bool = False,
+    mime_type: str = "",
+    file_size: int = 0,
+    filename: str = "",
+    is_outgoing: bool = False,
+    is_triggered: bool = None,
+    trigger_states: set = None,
+    target_media=None,
+    chat_id: str = "",
+    sender_id: str = "",
+    chat_username: str = "",
+    sender_username: str = "",
+    rule_override=None,
+) -> tuple:
+    """
+    Evaluates AUTO_SAVE_FILE_RULE (+ AUTO_SAVE_FILE_WHITELIST / AUTO_SAVE_FILE_BLACKLIST)
+    for a Telegram media attachment. Returns (allowed: bool, reason: str).
+    """
+    import config
+
+    rule = getattr(config, "AUTO_SAVE_FILE_RULE", "all") if rule_override is None else rule_override
+    wl = getattr(config, "AUTO_SAVE_FILE_WHITELIST", [])
+    bl = getattr(config, "AUTO_SAVE_FILE_BLACKLIST", [])
+
+    # Fast path when completely unrestricted
+    rule_s = str(rule).strip().lower() if rule is not None else "all"
+    if rule_s in ("all", "any", "*", "") and not wl and not bl:
+        return True, "unrestricted"
+
+    is_group = bool(getattr(message, "is_group", False)) and not is_private
+    is_channel = bool(getattr(message, "is_channel", False)) and not is_group and not is_private
+    peer_type = "private" if is_private else ("group" if is_group else "channel")
+
+    if not chat_id and message is not None:
+        chat_id = str(getattr(message, "chat_id", "") or "")
+    if not sender_id and message is not None:
+        sender_id = str(getattr(message, "sender_id", "") or "")
+    if not sender_username and message is not None:
+        s_obj = getattr(message, "sender", None)
+        sender_username = getattr(s_obj, "username", "") or ""
+    if not chat_username and message is not None:
+        c_obj = getattr(message, "chat", None)
+        chat_username = getattr(c_obj, "username", "") or ""
+
+    text_content = (getattr(message, "message", "") or "") if message is not None else ""
+    is_reply = bool(getattr(message, "is_reply", False)) if message is not None else False
+    trig_states = {str(s).lower() for s in (trigger_states or set())}
+    if is_private:
+        trig_states.add("private")
+    if mentioned:
+        trig_states.add("mentioned")
+    if is_reply:
+        trig_states.add("reply_to_me")
+    if is_triggered is None:
+        is_triggered = bool(is_private or mentioned or is_reply or trig_states)
+    if is_triggered:
+        trig_states.add("all")
+
+    m_type_raw = ""
+    media_obj = target_media if target_media is not None else (getattr(message, "media", None) if message is not None else None)
+    if media_obj is not None:
+        m_name = type(media_obj).__name__
+        if m_name == "MessageMediaPhoto":
+            m_type_raw = "album" if (message is not None and getattr(message, "grouped_id", None)) else "photo"
+        elif m_name == "MessageMediaPoll":
+            m_type_raw = "poll"
+        elif m_name == "MessageMediaWebPage":
+            m_type_raw = "webpage"
+        elif m_name == "MessageMediaDocument":
+            mime_l = (mime_type or "").lower()
+            doc = getattr(media_obj, "document", None)
+            attrs = [type(a).__name__ for a in (getattr(doc, "attributes", None) or [])]
+            if "DocumentAttributeSticker" in attrs or "webp" in mime_l and "sticker" in (filename or "").lower():
+                m_type_raw = "sticker"
+            elif "DocumentAttributeAnimated" in attrs or "gif" in mime_l:
+                m_type_raw = "gif"
+            elif "DocumentAttributeAudio" in attrs:
+                is_voice = any(getattr(a, "voice", False) for a in (getattr(doc, "attributes", None) or []) if type(a).__name__ == "DocumentAttributeAudio")
+                m_type_raw = "voice" if is_voice else "audio"
+            elif "DocumentAttributeVideo" in attrs:
+                m_type_raw = "video"
+            elif mime_l.startswith("audio/"):
+                m_type_raw = "audio"
+            elif mime_l.startswith("video/"):
+                m_type_raw = "video"
+            elif mime_l.startswith("image/"):
+                m_type_raw = "photo"
+            else:
+                m_type_raw = "document"
+        else:
+            m_type_raw = m_name.lower()
+
+    ext = Path(filename).suffix.lower().lstrip(".") if filename else ""
+    if not ext and mime_type:
+        _guessed_ext = mimetypes.guess_extension(str(mime_type).split(";", 1)[0].strip().lower())
+        if _guessed_ext:
+            ext = _guessed_ext.lstrip(".").lower()
+    ctx = {
+        "peer_type": peer_type,
+        "chat_id": str(chat_id),
+        "chat_username": str(chat_username),
+        "sender_id": str(sender_id),
+        "sender_username": str(sender_username),
+        "is_triggered": is_triggered,
+        "trigger_states": trig_states,
+        "media_type": m_type_raw,
+        "mime_type": (mime_type or "").lower(),
+        "ext": ext,
+        "size_bytes": int(file_size or 0),
+        "name": filename or "",
+        "text": text_content,
+        "is_caption": bool(text_content),
+        "outgoing": bool(is_outgoing),
+        "has_text": bool(text_content.strip()),
+    }
+
+    if bl:
+        if evaluate_rule_expression(bl, ctx, default_result=False):
+            return False, "matched AUTO_SAVE_FILE_BLACKLIST"
+
+    if wl:
+        if not evaluate_rule_expression(wl, ctx, default_result=False):
+            return False, "did not match AUTO_SAVE_FILE_WHITELIST"
+
+    if not evaluate_rule_expression(rule, ctx, default_result=True):
+        return False, f"did not match AUTO_SAVE_FILE_RULE ({rule})"
+
+    return True, "allowed"

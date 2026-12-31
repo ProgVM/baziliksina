@@ -485,7 +485,16 @@ async def on_new_message(event):
         await db.save_msg_meta(str(chat_id), msg_id, meta_text=combined_meta, raw_meta_dict=existing_meta.get("raw_meta") if existing_meta else None)
         
         logger.info(f"Recording outgoing message {msg_id} in chat {chat_id}: '{text[:100]}...'")
-        media_info = await download_and_cache_media(client, event.message, is_private=True, mentioned=True)
+        _out_chat_obj = getattr(event, "chat", None)
+        media_info = await download_and_cache_media(
+            client,
+            event.message,
+            is_private=is_private,
+            mentioned=getattr(event, "mentioned", False),
+            is_outgoing=True,
+            is_triggered=False,
+            chat_username=getattr(_out_chat_obj, "username", "") or "",
+        )
         if media_info:
             asyncio.create_task(upload_media_to_google_background(media_info))
         await db.save_message(str(chat_id), "model", text, media_info, msg_id)
@@ -508,7 +517,20 @@ async def on_new_message(event):
         asyncio.create_task(parse_and_cache_chat_metadata(client, db, chat_ent))
 
     text = await parse_message_payload(client, db, event.message)
-    media_info = await download_and_cache_media(client, event.message, is_private, event.mentioned)
+    _in_trig = bool(is_private or getattr(event, "mentioned", False))
+    _in_chat_obj = getattr(event, "chat", None)
+    _in_sender_user = getattr(sender, "username", "") or ""
+    _in_chat_user = getattr(_in_chat_obj, "username", "") or ""
+    media_info = await download_and_cache_media(
+        client,
+        event.message,
+        is_private,
+        getattr(event, "mentioned", False),
+        is_outgoing=is_outgoing,
+        is_triggered=_in_trig,
+        chat_username=_in_chat_user,
+        sender_username=_in_sender_user,
+    )
     if media_info:
         asyncio.create_task(upload_media_to_google_background(media_info))
 
@@ -649,7 +671,16 @@ async def on_message_edited(event):
             return
 
     new_text = await parse_message_payload(client, db, event.message)
-    media_info = await download_and_cache_media(client, event.message, event.is_private, event.mentioned)
+    _ed_chat_obj = getattr(event, "chat", None)
+    media_info = await download_and_cache_media(
+        client,
+        event.message,
+        event.is_private,
+        getattr(event, "mentioned", False),
+        is_outgoing=False,
+        is_triggered=bool(event.is_private or getattr(event, "mentioned", False)),
+        chat_username=getattr(_ed_chat_obj, "username", "") or "",
+    )
     if media_info:
         asyncio.create_task(upload_media_to_google_background(media_info))
 
@@ -710,11 +741,13 @@ async def main():
         service_manager.register_service("connection_monitor", lambda: services.connection_monitor(client, db, WORKSPACE_DIR, processed_msg_ids, entity_cache, schedule_debounce_query), description="Connection Monitor", is_custom=False)
         service_manager.register_service("timers_loop", run_timers_loop, description="Persistent Timers Loop", is_custom=False)
         service_manager.register_service("web_server", lambda: start_web_server(client, db, ai_manager), description="RESTful Web Server", is_custom=False)
+        service_manager.register_service("media_cleanup", lambda: services.media_cleanup_loop(db), description="Media Cache Disk Cleanup Service", is_custom=False)
 
         await service_manager.start_service("keep_alive")
         await service_manager.start_service("connection_monitor")
         await service_manager.start_service("timers_loop")
         await service_manager.start_service("web_server")
+        await service_manager.start_service("media_cleanup")
 
         await service_manager.sync_with_db()
         

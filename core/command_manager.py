@@ -304,6 +304,8 @@ class CommandManager:
         self._handlers["sql"] = self._cmd_sql
         self._handlers["request"] = self._cmd_request
         self._handlers["log"] = self._cmd_log
+        self._handlers["cleanup"] = self._cmd_cleanup
+        self._handlers["thinking"] = self._cmd_thinking
         self._handlers["help"] = self._cmd_help
         self._handlers["message"] = self._cmd_message
         self._handlers["msg"] = self._cmd_message
@@ -665,6 +667,8 @@ class CommandManager:
             "/sql [query] — Execute raw SQL query",
             "/request [method] [url] [json_data] — Send HTTP request",
             "/log [get/set] [lines/category/level] — Read or adjust log settings",
+            "/cleanup [--dry-run/-n] [stats] — Clean old/unused media caches on disk and prune DB refs",
+            "/thinking [status/list/set/reset/rules] [mode] [--global] — Manage thinking modes & switching rules",
             "/command /tool /tag /service /cron /timer /trigger — Manage system elements"
         ]
 
@@ -1132,6 +1136,146 @@ class CommandManager:
             return f"Success. Timer {t_id} deleted."
 
         return "Usage: /timer [list/add/delete] [delay_seconds/id] [description] [code]"
+
+    async def _cmd_cleanup(self, args: CLIArgs, user_id: int, chat_id: int, event) -> str:
+        """Clean old, orphaned, and over-limit media caches (/cleanup [stats] [--dry-run/-n])."""
+        if not await permission_manager.has_permission(user_id, required_rank=RankLevel.ADMIN):
+            return "Error: Permission denied."
+
+        from downloader import cleanup_media_storage, get_media_cache_stats
+        subcmd = args.positional[0].lower() if args.positional else "run"
+        if subcmd == "stats":
+            st = get_media_cache_stats()
+            lines = ["=== Media Cache Disk Usage ==="]
+            for name in ["temp_media", "emoji_cache", "avatar_cache", "gift_cache"]:
+                info = st[name]
+                lines.append(f"- {name}: {info['files']} files ({info['mb']} MB)")
+            ws_info = st.get("workspace_root")
+            if ws_info:
+                ws_state = "enabled" if ws_info.get("enabled") else "disabled"
+                lines.append(f"- workspace_root ({ws_state}): {ws_info['files']} files ({ws_info['mb']} MB)")
+            lines.append(f"- Cache Total: {st['total']['files']} files ({st['total']['mb']} MB)")
+            return "\n".join(lines)
+
+        dry_run = args.has_flag("dry-run", "n") or subcmd == "dry-run"
+        res = await cleanup_media_storage(db=self.db, dry_run=dry_run, force=True)
+        mode_label = "DRY-RUN" if dry_run else "DONE"
+        lines = [f"=== Media Cleanup ({mode_label}) ==="]
+        for bucket in ["temp_media", "emoji_cache", "avatar_cache", "gift_cache"]:
+            b = res[bucket]
+            freed_mb = round(b["freed_bytes"] / (1024 * 1024), 2)
+            lines.append(f"- {bucket}: -{b['removed_count']} files ({freed_mb} MB freed, {b['files_after']} left)")
+        ws_b = res.get("workspace_root", {})
+        if ws_b.get("enabled"):
+            ws_freed = round(ws_b["freed_bytes"] / (1024 * 1024), 2)
+            lines.append(f"- workspace_root: -{ws_b['removed_count']} files ({ws_freed} MB freed, {ws_b['files_after']} left)")
+        else:
+            lines.append("- workspace_root: skipped (WORKSPACE_CLEANUP_ENABLED=false)")
+        lines.extend([
+            f"- Total: -{res['total_removed']} files ({res['total_freed_mb']} MB freed)",
+            f"- DB media_info rows pruned: {res['db_rows_pruned']}",
+            f"- DB shared_memory entries pruned: {res['shared_memory_pruned']}",
+        ])
+        return "\n".join(lines)
+
+    async def _cmd_thinking(self, args: CLIArgs, user_id: int, chat_id: int, event) -> str:
+        """Inspect or switch AI thinking modes (/thinking [status/list/set/reset/rules] [mode] [--global])."""
+        if not await permission_manager.has_permission(user_id, required_rank=RankLevel.ADMIN):
+            return "Error: Permission denied."
+
+        from thinking_manager import (
+            build_thinking_config,
+            load_thinking_profiles,
+            parse_thinking_rules,
+        )
+
+        subcmd = args.positional[0].lower() if args.positional else "status"
+        profiles = load_thinking_profiles()
+        overrides = getattr(self.ai_manager, "_chat_thinking_overrides", {}) if self.ai_manager else {}
+        chat_key = str(chat_id)
+
+        if subcmd in ("status", "info"):
+            enabled = getattr(config, "THINKING_ENABLED", True)
+            default_mode = getattr(config, "THINKING_MODE", "") or getattr(config, "THINKING_LEVEL", "high")
+            chat_ov = overrides.get(chat_key)
+            rules = parse_thinking_rules()
+            lines = [
+                "=== Thinking Mode Status ===",
+                f"- Enabled: {enabled}",
+                f"- Default mode: {default_mode}",
+                f"- Fallback mode: {getattr(config, 'THINKING_FALLBACK_MODE', '') or 'none'}",
+                f"- Include thoughts: {getattr(config, 'THINKING_INCLUDE_THOUGHTS', False)}",
+                f"- This chat override: {chat_ov or 'none'}",
+                f"- Active rules count: {len(rules)}",
+            ]
+            return "\n".join(lines)
+
+        if subcmd in ("list", "modes"):
+            lines = ["=== Available Thinking Modes ==="]
+            for name, spec in sorted(profiles.items()):
+                lines.append(
+                    f"- {name}: enabled={spec.get('enabled', True)}, "
+                    f"level={spec.get('level')}, budget={spec.get('budget')}, "
+                    f"include_thoughts={spec.get('include_thoughts')}"
+                )
+            return "\n".join(lines)
+
+        if subcmd == "rules":
+            if len(args.positional) > 1:
+                tail_after_sub = args.raw_tail.strip()
+                if tail_after_sub.lower().startswith("rules"):
+                    new_rules = tail_after_sub[5:].strip()
+                else:
+                    new_rules = " ".join(args.positional[1:]).strip()
+                if len(new_rules) >= 2 and new_rules[0] == new_rules[-1] and new_rules[0] in ("\"", "'"):
+                    new_rules = new_rules[1:-1]
+                setattr(config, "THINKING_RULES", new_rules)
+                if self.db:
+                    await self.db.save_setting("THINKING_RULES", new_rules)
+                parsed = parse_thinking_rules(new_rules)
+                return f"Success. THINKING_RULES updated ({len(parsed)} rule(s))."
+            rules = parse_thinking_rules()
+            if not rules:
+                return "THINKING_RULES is empty."
+            lines = ["=== Active Thinking Rules (first match wins) ==="]
+            for idx, (cond, mode) in enumerate(rules, 1):
+                lines.append(f"{idx}. {cond} => {mode}")
+            return "\n".join(lines)
+
+        if subcmd in ("reset", "clear"):
+            if args.has_flag("global", "g"):
+                overrides.clear()
+                setattr(config, "THINKING_MODE", "")
+                if self.db:
+                    await self.db.save_setting("THINKING_MODE", "")
+                return "Success. Global thinking mode & all chat overrides reset."
+            if self.ai_manager and hasattr(self.ai_manager, "_chat_thinking_overrides"):
+                self.ai_manager._chat_thinking_overrides.pop(chat_key, None)
+            return f"Success. Thinking override cleared for chat {chat_key}."
+
+        # Allow /thinking set <mode> [--global] OR shorthand /thinking <mode> [--global]
+        target_mode = args.positional[1].lower() if (subcmd == "set" and len(args.positional) > 1) else subcmd
+        if target_mode == "set":
+            return "Usage: /thinking set <mode> [--global] | /thinking [status/list/reset/rules]"
+
+        if target_mode not in profiles:
+            try:
+                int(target_mode)
+            except ValueError:
+                return f"Error: Unknown thinking mode '{target_mode}'. Use /thinking list to inspect modes."
+
+        if args.has_flag("global", "g"):
+            setattr(config, "THINKING_MODE", target_mode)
+            if self.db:
+                await self.db.save_setting("THINKING_MODE", target_mode)
+            preview = build_thinking_config(target_mode)
+            return f"Success. Global THINKING_MODE set to '{target_mode}' ({preview})."
+
+        if self.ai_manager and hasattr(self.ai_manager, "_chat_thinking_overrides"):
+            self.ai_manager._chat_thinking_overrides[chat_key] = target_mode
+            preview = build_thinking_config(target_mode)
+            return f"Success. Chat {chat_key} thinking override set to '{target_mode}' ({preview})."
+        return "Error: AI Manager not bound."
 
     async def _cmd_element_trigger(self, args: CLIArgs, user_id: int, chat_id: int, event) -> str:
         """Triggers manager (/trigger)."""
